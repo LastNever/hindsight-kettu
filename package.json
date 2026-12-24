@@ -1,0 +1,21 @@
+{
+  "name": "hindsight-kettu",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Hindsight pluggable semantic & graph memory backend, reflect tool, and constellation studio plugin for Kettu.",
+  "license": "MIT",
+  "homepage": "https://github.com/LastNever/hindsight-kettu",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/LastNever/hindsight-kettu.git"
+  },
+  "scripts": {
+    "check": "tsc -p jsconfig.json",
+    "test": "node --test"
+  },
+  "devDependencies": {
+    "@kettuai/plugin-api": "^1.0.0",
+    "typescript": "^6.0.0"
+  }
+}

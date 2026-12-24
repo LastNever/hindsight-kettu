@@ -1,0 +1,17 @@
+[tools]
+node = "24"
+
+[tasks.check]
+description = "Run JavaScript syntax checks for plugin script and Atlas UI"
+run = [
+  "node --check sh.kettu/main.js",
+  "node --check sh.kettu/ui/app.js",
+]
+
+[tasks.test]
+description = "Run unit tests against the Kettu plugin test harness"
+run = "node --test"
+
+[tasks.verify]
+description = "Run all syntax checks and unit tests"
+depends = ["check", "test"]
