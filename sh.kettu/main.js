@@ -65,6 +65,7 @@ const MAX_STREAM_CHARS = 8 * 1024 * 1024
 const DEFAULT_FETCH_TIMEOUT_MS = 15000
 const STATUS_FETCH_TIMEOUT_MS = 4500
 const CONTEXT_FETCH_TIMEOUT_MS = 1400
+const MIN_RETRY_TIMEOUT_MS = 1000
 const GRAPH_FETCH_TIMEOUT_MS = 25000
 const TOOL_REFLECT_TIMEOUT_MS = 28000
 const UI_REFLECT_TIMEOUT_MS = 90000
@@ -112,13 +113,34 @@ function toHindsightError(err, secretToRedact) {
   if (secretToRedact) {
     msg = redactSecret(msg, secretToRedact)
   }
-  if (/timeout|timed out|abort/i.test(msg)) {
+  if (/timeout|timed out|abort|超时/i.test(msg)) {
     return new HindsightError('timeout', msg)
   }
   if (/not among the domains|permission|origin/i.test(msg)) {
     return new HindsightError('needs_setup', msg)
   }
   return new HindsightError('failed', msg)
+}
+
+/**
+ * Detects transient socket/TLS disconnects (such as a cold proxy tunnel or keep-alive reset)
+ * that are safe to retry once on idempotent GET requests.
+ * @param {unknown} err
+ * @returns {boolean}
+ */
+function isTransientDisconnectError(err) {
+  const msg = err instanceof Error ? err.message : String(err || '')
+  if (!msg) return false
+  if (
+    /timeout|timed out|abort|超时|not among the domains|permission|origin|larger than|256\s*kb|econnrefused|enotfound|certificate/i.test(
+      msg,
+    )
+  ) {
+    return false
+  }
+  return /socket disconnected|before secure tls|econnreset|socket hang up|epipe|unexpected eof|connection reset|closed before|premature close|broken pipe/i.test(
+    msg,
+  )
 }
 
 // ---------------------------------------------------------------------------
@@ -1252,6 +1274,7 @@ async function fetchViaOpen(url, init, maxChars) {
  * Performs an HTTP JSON request against Hindsight via Kettu's sandboxed network API.
  * Uses `network.open` streaming when `opts.stream` is true or when `network.fetch`
  * hits Kettu's 256 KB single-shot limit.
+ * Retries idempotent `GET` requests once on transient socket/TLS disconnects within the time budget.
  * @param {HindsightConfig} cfg
  * @param {'GET' | 'POST' | 'PATCH' | 'DELETE'} method
  * @param {string} pathAndQuery
@@ -1268,36 +1291,60 @@ async function hindsightFetch(cfg, method, pathAndQuery, opts) {
   if (cfg.apiKey) {
     headers['Authorization'] = 'Bearer ' + cfg.apiKey
   }
-  /** @type {FetchInit} */
-  const init = {
-    method,
-    headers,
-    timeoutMs: options.timeoutMs || DEFAULT_FETCH_TIMEOUT_MS,
-  }
+  /** @type {string | undefined} */
+  let bodyJson
   if (options.body !== undefined && method !== 'GET') {
     headers['Content-Type'] = 'application/json'
-    init.body = JSON.stringify(options.body)
+    bodyJson = JSON.stringify(options.body)
   }
-  if (options.stream) {
+
+  const totalTimeoutMs = options.timeoutMs || DEFAULT_FETCH_TIMEOUT_MS
+  const canRetry = method === 'GET'
+  const startedAt = Date.now()
+  let useStream = options.stream === true
+
+  for (let attempt = 0; attempt < (canRetry ? 2 : 1); attempt++) {
+    const remainingBefore = totalTimeoutMs - (Date.now() - startedAt)
+    const timeoutMs =
+      attempt === 0 ? totalTimeoutMs : Math.max(MIN_RETRY_TIMEOUT_MS, remainingBefore)
+    /** @type {FetchInit} */
+    const init = {
+      method,
+      headers,
+      timeoutMs,
+    }
+    if (bodyJson !== undefined) {
+      init.body = bodyJson
+    }
+
     try {
-      return await fetchViaOpen(url, init)
+      if (useStream) {
+        return await fetchViaOpen(url, init)
+      }
+      try {
+        return await kettu.call('network.fetch', url, init)
+      } catch (err) {
+        const rawMsg = err instanceof Error ? err.message : String(err || '')
+        if (/larger than|network\.open|256\s*kb/i.test(rawMsg)) {
+          useStream = true
+          return await fetchViaOpen(url, init)
+        }
+        throw err
+      }
     } catch (err) {
+      const remainingAfter = totalTimeoutMs - (Date.now() - startedAt)
+      if (
+        attempt === 0 &&
+        canRetry &&
+        remainingAfter >= MIN_RETRY_TIMEOUT_MS &&
+        isTransientDisconnectError(err)
+      ) {
+        continue
+      }
       throw toHindsightError(err, cfg.apiKey)
     }
   }
-  try {
-    return await kettu.call('network.fetch', url, init)
-  } catch (err) {
-    const rawMsg = err instanceof Error ? err.message : String(err || '')
-    if (/larger than|network\.open|256\s*kb/i.test(rawMsg)) {
-      try {
-        return await fetchViaOpen(url, init)
-      } catch (streamErr) {
-        throw toHindsightError(streamErr, cfg.apiKey)
-      }
-    }
-    throw toHindsightError(err, cfg.apiKey)
-  }
+  throw new HindsightError('failed', 'Hindsight request exhausted retries.')
 }
 
 /**

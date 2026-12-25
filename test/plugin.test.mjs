@@ -682,5 +682,75 @@ test('streaming network.open handles multi-part >256KB graph responses cleanly',
   assert.equal(msg.graph.edges.length, 1)
 })
 
+test('GET requests retry once on transient TLS/socket disconnect but POST does not retry', async () => {
+  let getAttempts = 0
+  const getPlugin = createHarness((req) => {
+    getAttempts++
+    if (getAttempts === 1) {
+      throw new Error(
+        '代理 http://127.0.0.1:7890 无法连接 hs.example.test（Client network socket disconnected before secure TLS connection was established）',
+      )
+    }
+    assert.equal(req.method, 'GET')
+    return {
+      status: 200,
+      body: {
+        items: [{ id: 'mem-retry-ok', text: 'Recovered on retry', fact_type: 'world', tags: [] }],
+        total: 1,
+      },
+    }
+  })
+
+  const listed = await getPlugin.hook('memory.list', {
+    scope: { layer: 'global' },
+    offset: 0,
+    limit: 10,
+  })
+  assert.equal(getAttempts, 2)
+  assert.equal(listed.items.length, 1)
+  assert.equal(listed.items[0].id, 'mem-retry-ok')
+
+  let statusAttempts = 0
+  const statusPlugin = createHarness(() => {
+    statusAttempts++
+    if (statusAttempts === 1) {
+      throw new Error('read ECONNRESET')
+    }
+    return { status: 200, body: { total_nodes: 7, total_observations: 2 } }
+  })
+  const status = await statusPlugin.hook('memory.getStatus', {})
+  assert.equal(statusAttempts, 2)
+  assert.equal(status.healthy, true)
+  assert.equal(status.counts.global, 7)
+
+  let postAttempts = 0
+  const postPlugin = createHarness(() => {
+    postAttempts++
+    throw new Error('Client network socket disconnected before secure TLS connection was established')
+  })
+  const created = await postPlugin.hook('memory.create', {
+    scope: { layer: 'global' },
+    draft: { title: 'No retry on POST', description: 'Desc', body: 'Body' },
+    source: { agentId: null, sessionId: null },
+  })
+  assert.equal(postAttempts, 1)
+  assert.equal(created.ok, false)
+  assert.equal(created.code, 'failed')
+})
+
+test('localized Chinese timeout errors map to timeout code and do not retry', async () => {
+  let attempts = 0
+  const plugin = createHarness(() => {
+    attempts++
+    throw new Error('通过代理 http://127.0.0.1:7890 连接 hs.example.test 超时，请检查代理是否运行正常')
+  })
+
+  const status = await plugin.hook('memory.getStatus', {})
+  assert.equal(attempts, 1)
+  assert.equal(status.healthy, false)
+  assert.match(status.summary, /^timeout:/)
+})
+
+
 
 
