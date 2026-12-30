@@ -682,7 +682,7 @@ test('streaming network.open handles multi-part >256KB graph responses cleanly',
   assert.equal(msg.graph.edges.length, 1)
 })
 
-test('GET requests retry once on transient TLS/socket disconnect but POST does not retry', async () => {
+test('GET requests retry on transient disconnects and POST /memories retries pre-send TLS drops but not post-send hangs', async () => {
   let getAttempts = 0
   const getPlugin = createHarness((req) => {
     getAttempts++
@@ -723,19 +723,227 @@ test('GET requests retry once on transient TLS/socket disconnect but POST does n
   assert.equal(status.healthy, true)
   assert.equal(status.counts.global, 7)
 
-  let postAttempts = 0
-  const postPlugin = createHarness(() => {
-    postAttempts++
-    throw new Error('Client network socket disconnected before secure TLS connection was established')
+  // Pre-send TLS disconnect on POST /memories retries safely (zero HTTP bytes reached server).
+  let preSendPostAttempts = 0
+  const preSendPostPlugin = createHarness((req) => {
+    if (req.method === 'POST' && req.url.endsWith('/memories')) {
+      preSendPostAttempts++
+      if (preSendPostAttempts === 1) {
+        throw new Error(
+          '代理 http://127.0.0.1:7890 无法连接 hs.example.test（Client network socket disconnected before secure TLS connection was e...）',
+        )
+      }
+      return { status: 200, body: { success: true, bank_id: 'default', items_count: 1, async: false } }
+    }
+    return { status: 200, body: { items: [], total: 0 } }
   })
-  const created = await postPlugin.hook('memory.create', {
+  const preSendCreated = await preSendPostPlugin.hook('memory.create', {
     scope: { layer: 'global' },
-    draft: { title: 'No retry on POST', description: 'Desc', body: 'Body' },
+    draft: { title: 'Retry pre-send TLS', description: 'Desc', body: 'Body' },
     source: { agentId: null, sessionId: null },
   })
-  assert.equal(postAttempts, 1)
-  assert.equal(created.ok, false)
-  assert.equal(created.code, 'failed')
+  assert.equal(preSendPostAttempts, 2)
+  assert.equal(preSendCreated.ok, true)
+
+  // Mid-flight / post-send socket hang up on POST /memories must NOT blindly re-POST.
+  let postHangAttempts = 0
+  let lookupAttempts = 0
+  const postHangPlugin = createHarness((req) => {
+    if (req.method === 'POST' && req.url.endsWith('/memories')) {
+      postHangAttempts++
+      throw new Error('socket hang up')
+    }
+    if (req.method === 'GET' && req.url.includes('/memories/list?document_id=')) {
+      lookupAttempts++
+      return { status: 200, body: { items: [], total: 0 } }
+    }
+    return { status: 404, body: {} }
+  })
+  const postHangCreated = await postHangPlugin.hook('memory.create', {
+    scope: { layer: 'global' },
+    draft: { title: 'No re-POST on hang up', description: 'Desc', body: 'Body' },
+    source: { agentId: null, sessionId: null },
+  })
+  assert.equal(postHangAttempts, 1)
+  assert.equal(lookupAttempts, 1)
+  assert.equal(postHangCreated.ok, false)
+  assert.equal(postHangCreated.code, 'failed')
+})
+
+test('second transient disconnect backs off 250ms and recovers on third attempt', async () => {
+  let attempts = 0
+  const plugin = createHarness(() => {
+    attempts++
+    if (attempts <= 2) {
+      throw new Error(
+        '代理 http://127.0.0.1:7890 无法连接 hs.example.test（Client network socket disconnected before secure TLS connection was e...）',
+      )
+    }
+    return {
+      status: 200,
+      body: {
+        items: [{ id: 'mem-third-try', text: 'Recovered on third try', fact_type: 'world', tags: [] }],
+        total: 1,
+      },
+    }
+  })
+
+  const listPromise = plugin.hook('memory.list', {
+    scope: { layer: 'global' },
+    offset: 0,
+    limit: 10,
+  })
+  await plugin.advance(300)
+  const listed = await listPromise
+  assert.equal(attempts, 3)
+  assert.equal(listed.items.length, 1)
+  assert.equal(listed.items[0].id, 'mem-third-try')
+})
+
+test('idempotent POST recall and reflect retry on transient disconnects and 502/503 responses', async () => {
+  let recallAttempts = 0
+  const recallTimeouts = []
+  const recallPlugin = createHarness((req) => {
+    recallAttempts++
+    recallTimeouts.push(req.timeoutMs)
+    if (recallAttempts === 1) {
+      throw new Error('UND_ERR_SOCKET: other side closed')
+    }
+    if (recallAttempts === 2) {
+      return { status: 502, body: { detail: 'Bad Gateway' } }
+    }
+    return {
+      status: 200,
+      body: {
+        results: [
+          { id: 'rec-ok', text: 'Recovered semantic hit', type: 'world', tags: [], scores: { final: 0.9 } },
+        ],
+      },
+    }
+  })
+
+  const recallPromise = recallPlugin.hook('memory.list', {
+    scope: { layer: 'global' },
+    query: 'proxy resilience',
+    offset: 0,
+    limit: 10,
+  })
+  await recallPlugin.advance(300)
+  const recalled = await recallPromise
+  assert.equal(recallAttempts, 3)
+  assert.deepEqual(recallTimeouts, [30000, 30000, 29750])
+  assert.equal(recalled.items[0].id, 'rec-ok')
+
+  let reflectAttempts = 0
+  const reflectPlugin = createHarness(() => {
+    reflectAttempts++
+    if (reflectAttempts === 1) {
+      return { status: 503, body: { detail: 'Service temporarily unavailable' } }
+    }
+    return { status: 200, body: { text: 'Recovered reflection.', abstained: false } }
+  })
+  const reflected = await reflectPlugin.tool('reflect', { query: 'test retry' })
+  assert.equal(reflectAttempts, 2)
+  assert.equal(reflected.text, 'Recovered reflection.')
+})
+
+test('memory.create uses 60s sync timeout, supports async retainMode, and reconciles timed-out commits', async () => {
+  // 1. Default sync mode uses 60s timeout and async: false.
+  let syncTimeout = 0
+  let syncAsyncFlag = null
+  const syncPlugin = createHarness((req) => {
+    if (req.method === 'POST' && req.url.endsWith('/memories')) {
+      syncTimeout = req.timeoutMs
+      syncAsyncFlag = req.body.async
+      return { status: 200, body: { success: true, bank_id: 'default', items_count: 1, async: false } }
+    }
+    return { status: 200, body: { items: [], total: 0 } }
+  })
+  const syncRes = await syncPlugin.hook('memory.create', {
+    scope: { layer: 'global' },
+    draft: { title: 'Sync timeout check', description: 'Desc', body: 'Body' },
+    source: { agentId: null, sessionId: null },
+  })
+  assert.equal(syncRes.ok, true)
+  assert.equal(syncTimeout, 60000)
+  assert.equal(syncAsyncFlag, false)
+
+  // 2. Async retainMode sets async: true and skips post-write lookup.
+  let asyncLookupCalled = false
+  let asyncFlag = null
+  const asyncPlugin = createHarness(
+    (req) => {
+      if (req.method === 'POST' && req.url.endsWith('/memories')) {
+        asyncFlag = req.body.async
+        return { status: 200, body: { success: true, bank_id: 'default', items_count: 1, async: true } }
+      }
+      asyncLookupCalled = true
+      return { status: 200, body: { items: [], total: 0 } }
+    },
+    { settings: { retainMode: 'async' } },
+  )
+  const asyncRes = await asyncPlugin.hook('memory.create', {
+    scope: { layer: 'global' },
+    draft: { title: 'Async write', description: 'Fast', body: 'Queued in background' },
+    source: { agentId: null, sessionId: null },
+  })
+  assert.equal(asyncRes.ok, true)
+  assert.equal(asyncFlag, true)
+  assert.equal(asyncLookupCalled, false)
+  assert.match(asyncRes.entry.id, /^kettu-global-/)
+
+  // 3. Timed-out POST /memories reconciles via document_id and succeeds if server committed.
+  let capturedDocId = ''
+  const reconcilePlugin = createHarness((req) => {
+    if (req.method === 'POST' && req.url.endsWith('/memories')) {
+      capturedDocId = req.body.items[0].document_id
+      throw new Error('通过代理 http://127.0.0.1:7890 连接 hs.example.test 超时，请检查代理是否运行正常')
+    }
+    if (req.method === 'GET' && req.url.includes('/memories/list?document_id=' + capturedDocId)) {
+      return {
+        status: 200,
+        body: {
+          items: [
+            {
+              id: 'unit-reconciled-1',
+              text: 'Reconciled write — Committed on server\n\nBody text',
+              fact_type: 'world',
+              tags: [],
+              metadata: {
+                kettu_layer: 'global',
+                kettu_title: 'Reconciled write',
+                kettu_description: 'Committed on server',
+              },
+            },
+          ],
+          total: 1,
+        },
+      }
+    }
+    return { status: 404, body: {} }
+  })
+  const reconciled = await reconcilePlugin.hook('memory.create', {
+    scope: { layer: 'global' },
+    draft: { title: 'Reconciled write', description: 'Committed on server', body: 'Body text' },
+    source: { agentId: null, sessionId: null },
+  })
+  assert.equal(reconciled.ok, true)
+  assert.equal(reconciled.entry.id, 'unit-reconciled-1')
+
+  // 4. Timed-out POST /memories returns timeout error when document_id is not found.
+  const missedPlugin = createHarness((req) => {
+    if (req.method === 'POST' && req.url.endsWith('/memories')) {
+      throw new Error('通过代理 http://127.0.0.1:7890 连接 hs.example.test 超时')
+    }
+    return { status: 200, body: { items: [], total: 0 } }
+  })
+  const missed = await missedPlugin.hook('memory.create', {
+    scope: { layer: 'global' },
+    draft: { title: 'Uncommitted timeout', description: 'Desc', body: 'Body' },
+    source: { agentId: null, sessionId: null },
+  })
+  assert.equal(missed.ok, false)
+  assert.equal(missed.code, 'timeout')
 })
 
 test('localized Chinese timeout errors map to timeout code and do not retry', async () => {

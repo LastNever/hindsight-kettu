@@ -2,7 +2,7 @@
   "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
   "name": "hindsight-kettu",
   "displayName": "hindsight-kettu",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "description": "Hindsight memory backend, reflect tool, and nebula studio.",
   "homepage": "https://github.com/LastNever/hindsight-kettu",
   "repository": "https://github.com/LastNever/hindsight-kettu",
@@ -305,6 +305,35 @@
             "en": "Timeout in seconds for /reflect calls from hindsight_kettu__reflect (10–300, default 60; Atlas Reflect uses at least 90s).",
             "zh-CN": "hindsight_kettu__reflect 工具调用 /reflect 的超时时间（10–300 秒，默认 60；星云反思台至少 90 秒）。"
           }
+        },
+        {
+          "key": "retainMode",
+          "type": "select",
+          "default": "sync",
+          "title": {
+            "en": "Memory write mode",
+            "zh-CN": "记忆写入模式"
+          },
+          "description": {
+            "en": "Sync waits up to 60s for Hindsight extraction so new memories are immediately searchable. Async queues writes in the background for fast return when your LLM is slow.",
+            "zh-CN": "「同步」最多等待 60 秒完成抽取并立即可检索；「异步」由服务端后台排队抽取并快速返回，可彻底避免慢模型写入超时。"
+          },
+          "options": [
+            {
+              "value": "sync",
+              "title": {
+                "en": "Sync (default, up to 60s)",
+                "zh-CN": "同步写入（默认，最长等待 60 秒）"
+              }
+            },
+            {
+              "value": "async",
+              "title": {
+                "en": "Async (fast background queue)",
+                "zh-CN": "异步写入（后台排队，快速返回）"
+              }
+            }
+          ]
         }
       ],
       "memoryBackend": {

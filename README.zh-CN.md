@@ -89,6 +89,7 @@ flowchart LR
 | `contextLimit` | `20` | 新会话开场注入的最近记忆条数上限（`10` / `20` / `30` / `50`）。 |
 | `recallMinScore` | `0.2` | 语义召回最低相关度阈值（`0`–`1`，设为 `0` 关闭过滤）。 |
 | `reflectTimeoutSeconds` | `60` | `hindsight_kettu__reflect` 工具调用 `/reflect` 的超时时间（`10`–`300` 秒，默认 `60`；星云反思台至少 `90` 秒）。 |
+| `retainMode` | `sync` | 记忆写入模式：`sync`（同步等待最长 60 秒完成抽取并立即可检索）或 `async`（后台排队抽取并快速返回）。 |
 
 ---
 

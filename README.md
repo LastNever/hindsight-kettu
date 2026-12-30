@@ -90,6 +90,7 @@ Install directly in Kettu from this repository URL (`https://github.com/LastNeve
 | `contextLimit` | `20` | Maximum recent memories injected into new session starting context (`10` / `20` / `30` / `50`). |
 | `recallMinScore` | `0.2` | Minimum semantic recall score threshold (`0`–`1`; set `0` to disable). |
 | `reflectTimeoutSeconds` | `60` | Timeout in seconds for `/reflect` calls from `hindsight_kettu__reflect` (`10`–`300`, default `60`; Atlas Reflect uses at least `90s`). |
+| `retainMode` | `sync` | Memory write mode: `sync` (wait up to 60s for extraction so new memories are immediately searchable) or `async` (queue in background for fast return). |
 
 ---
 

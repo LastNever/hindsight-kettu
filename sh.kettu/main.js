@@ -62,10 +62,14 @@ const MAX_GRAPH_LIMIT = 400
 const MAX_GRAPH_EDGES = 1500
 const MAX_STREAM_CHARS = 8 * 1024 * 1024
 
-const DEFAULT_FETCH_TIMEOUT_MS = 15000
-const STATUS_FETCH_TIMEOUT_MS = 4500
+const DEFAULT_FETCH_TIMEOUT_MS = 20000
+const RECALL_FETCH_TIMEOUT_MS = 30000
+const CREATE_FETCH_TIMEOUT_MS = 60000
+const CREATE_LOOKUP_TIMEOUT_MS = 5000
+const STATUS_FETCH_TIMEOUT_MS = 6000
 const CONTEXT_FETCH_TIMEOUT_MS = 1400
-const MIN_RETRY_TIMEOUT_MS = 1000
+const MIN_RETRY_TIMEOUT_MS = 400
+const RETRY_BACKOFF_MS = 250
 const GRAPH_FETCH_TIMEOUT_MS = 25000
 const DEFAULT_REFLECT_TIMEOUT_SECONDS = 60
 const MIN_REFLECT_TIMEOUT_SECONDS = 10
@@ -126,24 +130,67 @@ function toHindsightError(err, secretToRedact) {
 }
 
 /**
- * Detects transient socket/TLS disconnects (such as a cold proxy tunnel or keep-alive reset)
- * that are safe to retry once on idempotent GET requests.
+ * Detects connection failures that strictly happened before any HTTP request bytes
+ * reached the server (TCP connect / proxy CONNECT tunnel / TLS handshake failures).
+ * Safe to retry across all HTTP methods without risking duplicate writes.
  * @param {unknown} err
  * @returns {boolean}
  */
-function isTransientDisconnectError(err) {
+function isPreSendDisconnectError(err) {
   const msg = err instanceof Error ? err.message : String(err || '')
   if (!msg) return false
   if (
-    /timeout|timed out|abort|超时|not among the domains|permission|origin|larger than|256\s*kb|econnrefused|enotfound|certificate/i.test(
+    /not among the domains|permission|origin|larger than|256\s*kb|econnrefused|enotfound|eai_again|certificate|self[- ]signed|unable to verify/i.test(
       msg,
     )
   ) {
     return false
   }
-  return /socket disconnected|before secure tls|econnreset|socket hang up|epipe|unexpected eof|connection reset|closed before|premature close|broken pipe/i.test(
+  return /before secure tls|socket disconnected before|tls handshake|ssl handshake|failed to receive handshake|proxy connection ended before|tunneling socket could not be established|connect econnreset|connect etimedout/i.test(
     msg,
   )
+}
+
+/**
+ * Detects transient socket/TLS disconnects (such as a cold proxy tunnel or keep-alive reset)
+ * that are safe to retry on idempotent requests.
+ * @param {unknown} err
+ * @returns {boolean}
+ */
+function isTransientDisconnectError(err) {
+  if (isPreSendDisconnectError(err)) return true
+  const msg = err instanceof Error ? err.message : String(err || '')
+  if (!msg) return false
+  if (
+    /timeout|timed out|abort|超时|not among the domains|permission|origin|larger than|256\s*kb|econnrefused|enotfound|eai_again|certificate|self[- ]signed|unable to verify/i.test(
+      msg,
+    )
+  ) {
+    return false
+  }
+  return /socket disconnected|econnreset|socket hang up|epipe|unexpected eof|connection reset|closed before|premature close|broken pipe|other side closed/i.test(
+    msg,
+  )
+}
+
+/**
+ * Detects transient gateway/upstream HTTP status codes safe to retry on idempotent requests.
+ * @param {number} status
+ * @returns {boolean}
+ */
+function isRetryableHttpStatus(status) {
+  return status === 502 || status === 503 || status === 504
+}
+
+/**
+ * Sleeps for `ms` milliseconds using the sandbox timer.
+ * @param {number} ms
+ * @returns {Promise<void>}
+ */
+function sleep(ms) {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms)
+  })
 }
 
 // ---------------------------------------------------------------------------
@@ -407,6 +454,7 @@ function buildQueryString(params) {
  *   contextLimit: number
  *   recallMinScore: number
  *   reflectTimeoutMs: number
+ *   retainMode: 'sync' | 'async'
  * }} HindsightConfig
  */
 
@@ -568,6 +616,7 @@ async function readConfig() {
   const contextLimitRaw = String((await kettu.call('settings.get', 'contextLimit')) || String(DEFAULT_CONTEXT_LIMIT)).trim()
   const recallMinScoreRaw = String((await kettu.call('settings.get', 'recallMinScore')) || '').trim()
   const reflectTimeoutRaw = String((await kettu.call('settings.get', 'reflectTimeoutSeconds')) || '').trim()
+  const retainModeRaw = String((await kettu.call('settings.get', 'retainMode')) || 'sync').trim()
   const apiKeySecret = await kettu.call('settings.secret', 'apiKey')
   const apiKey = apiKeySecret && String(apiKeySecret).trim() ? String(apiKeySecret).trim() : null
 
@@ -619,6 +668,8 @@ async function readConfig() {
     }
   }
 
+  const retainMode = retainModeRaw === 'async' ? 'async' : 'sync'
+
   return {
     endpoint,
     apiKey,
@@ -634,6 +685,7 @@ async function readConfig() {
     contextLimit,
     recallMinScore,
     reflectTimeoutMs: reflectTimeoutSeconds * 1000,
+    retainMode,
   }
 }
 
@@ -1297,11 +1349,15 @@ async function fetchViaOpen(url, init, maxChars) {
  * Performs an HTTP JSON request against Hindsight via Kettu's sandboxed network API.
  * Uses `network.open` streaming when `opts.stream` is true or when `network.fetch`
  * hits Kettu's 256 KB single-shot limit.
- * Retries idempotent `GET` requests once on transient socket/TLS disconnects within the time budget.
+ * Retries within the total time budget:
+ * - Pre-send TCP/TLS/proxy-tunnel disconnects retry across all HTTP methods (no duplicate writes).
+ * - Mid-flight transient disconnects and HTTP 502/503/504 retry on idempotent requests
+ *   (`GET`, `PATCH`, `DELETE`, or `POST` with `opts.idempotent: true`).
+ * - First retry is immediate (0 ms); subsequent retries apply a brief backoff (`RETRY_BACKOFF_MS`).
  * @param {HindsightConfig} cfg
  * @param {'GET' | 'POST' | 'PATCH' | 'DELETE'} method
  * @param {string} pathAndQuery
- * @param {{ body?: unknown; timeoutMs?: number; stream?: boolean }} [opts]
+ * @param {{ body?: unknown; timeoutMs?: number; stream?: boolean; idempotent?: boolean; maxRetries?: number }} [opts]
  * @returns {Promise<FetchResponse>}
  */
 async function hindsightFetch(cfg, method, pathAndQuery, opts) {
@@ -1322,11 +1378,19 @@ async function hindsightFetch(cfg, method, pathAndQuery, opts) {
   }
 
   const totalTimeoutMs = options.timeoutMs || DEFAULT_FETCH_TIMEOUT_MS
-  const canRetry = method === 'GET'
+  const isIdempotent =
+    options.idempotent === true || method === 'GET' || method === 'PATCH' || method === 'DELETE'
+  const maxRetries =
+    typeof options.maxRetries === 'number'
+      ? Math.max(0, Math.floor(options.maxRetries))
+      : totalTimeoutMs >= 3000
+        ? 2
+        : 1
+  const maxAttempts = maxRetries + 1
   const startedAt = Date.now()
   let useStream = options.stream === true
 
-  for (let attempt = 0; attempt < (canRetry ? 2 : 1); attempt++) {
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
     const remainingBefore = totalTimeoutMs - (Date.now() - startedAt)
     const timeoutMs =
       attempt === 0 ? totalTimeoutMs : Math.max(MIN_RETRY_TIMEOUT_MS, remainingBefore)
@@ -1341,28 +1405,43 @@ async function hindsightFetch(cfg, method, pathAndQuery, opts) {
     }
 
     try {
+      /** @type {FetchResponse} */
+      let res
       if (useStream) {
-        return await fetchViaOpen(url, init)
-      }
-      try {
-        return await kettu.call('network.fetch', url, init)
-      } catch (err) {
-        const rawMsg = err instanceof Error ? err.message : String(err || '')
-        if (/larger than|network\.open|256\s*kb/i.test(rawMsg)) {
-          useStream = true
-          return await fetchViaOpen(url, init)
+        res = await fetchViaOpen(url, init)
+      } else {
+        try {
+          res = await kettu.call('network.fetch', url, init)
+        } catch (err) {
+          const rawMsg = err instanceof Error ? err.message : String(err || '')
+          if (/larger than|network\.open|256\s*kb/i.test(rawMsg)) {
+            useStream = true
+            res = await fetchViaOpen(url, init)
+          } else {
+            throw err
+          }
         }
-        throw err
       }
+
+      if (attempt < maxAttempts - 1 && isIdempotent && isRetryableHttpStatus(res.status)) {
+        const remainingAfter = totalTimeoutMs - (Date.now() - startedAt)
+        const delayMs = attempt === 0 ? 0 : RETRY_BACKOFF_MS
+        if (remainingAfter >= delayMs + MIN_RETRY_TIMEOUT_MS) {
+          if (delayMs > 0) await sleep(delayMs)
+          continue
+        }
+      }
+      return res
     } catch (err) {
-      const remainingAfter = totalTimeoutMs - (Date.now() - startedAt)
-      if (
-        attempt === 0 &&
-        canRetry &&
-        remainingAfter >= MIN_RETRY_TIMEOUT_MS &&
-        isTransientDisconnectError(err)
-      ) {
-        continue
+      const retryable =
+        isPreSendDisconnectError(err) || (isIdempotent && isTransientDisconnectError(err))
+      if (attempt < maxAttempts - 1 && retryable) {
+        const remainingAfter = totalTimeoutMs - (Date.now() - startedAt)
+        const delayMs = attempt === 0 ? 0 : RETRY_BACKOFF_MS
+        if (remainingAfter >= delayMs + MIN_RETRY_TIMEOUT_MS) {
+          if (delayMs > 0) await sleep(delayMs)
+          continue
+        }
       }
       throw toHindsightError(err, cfg.apiKey)
     }
@@ -1484,8 +1563,9 @@ async function recallMemories(cfg, bankId, opts) {
   }
   const res = await hindsightFetch(cfg, 'POST', bankPath(bankId, '/memories/recall'), {
     body: payload,
-    timeoutMs: opts.timeoutMs,
+    timeoutMs: opts.timeoutMs || RECALL_FETCH_TIMEOUT_MS,
     stream: true,
+    idempotent: true,
   })
   if (res.status === 404) {
     return []
@@ -1538,6 +1618,7 @@ async function reflectBank(cfg, bankId, opts) {
     body: payload,
     timeoutMs: opts.timeoutMs || cfg.reflectTimeoutMs || DEFAULT_TOOL_REFLECT_TIMEOUT_MS,
     stream: true,
+    idempotent: true,
   })
   if (res.status < 200 || res.status >= 300) {
     throw mapHttpError(res.status, res.body, cfg.apiKey)
@@ -2161,34 +2242,59 @@ async function handleCreate(req) {
     if (target.writeTags.length > 0) {
       item.tags = target.writeTags
     }
+    const retainAsync = cfg.retainMode === 'async'
     const payload = {
       items: [item],
-      async: false,
+      async: retainAsync,
     }
 
-    const res = await hindsightFetch(cfg, 'POST', bankPath(target.bankId, '/memories'), {
-      body: payload,
-      timeoutMs: DEFAULT_FETCH_TIMEOUT_MS,
-    })
-    if (res.status < 200 || res.status >= 300) {
-      throw mapHttpError(res.status, res.body, cfg.apiKey)
+    /** @type {HindsightError | null} */
+    let createErr = null
+    try {
+      const res = await hindsightFetch(cfg, 'POST', bankPath(target.bankId, '/memories'), {
+        body: payload,
+        timeoutMs: retainAsync ? DEFAULT_FETCH_TIMEOUT_MS : CREATE_FETCH_TIMEOUT_MS,
+      })
+      if (res.status < 200 || res.status >= 300) {
+        throw mapHttpError(res.status, res.body, cfg.apiKey)
+      }
+    } catch (err) {
+      const hErr = toHindsightError(err, cfg.apiKey)
+      const maybeCommitted =
+        !isPreSendDisconnectError(err) &&
+        (hErr.code === 'timeout' ||
+          isTransientDisconnectError(err) ||
+          (typeof hErr.status === 'number' && isRetryableHttpStatus(hErr.status)))
+      if (!maybeCommitted) {
+        throw hErr
+      }
+      createErr = hErr
     }
 
-    // Best-effort resolve the extracted memory unit ID created for this document.
+    // Best-effort resolve the extracted memory unit ID (or reconcile a possibly-committed write).
     /** @type {PluginMemoryEntry | null} */
     let resolvedEntry = null
-    try {
-      const lookup = await listMemoryUnits(cfg, target.bankId, {
-        documentId: docId,
-        limit: 1,
-        offset: 0,
-        timeoutMs: 4000,
-      })
-      if (lookup.items.length > 0) {
-        resolvedEntry = decodeMemoryEntry(lookup.items[0], { draft, source })
+    if (!retainAsync || createErr) {
+      try {
+        const lookup = await listMemoryUnits(cfg, target.bankId, {
+          documentId: docId,
+          limit: 1,
+          offset: 0,
+          timeoutMs: CREATE_LOOKUP_TIMEOUT_MS,
+        })
+        if (lookup.items.length > 0) {
+          resolvedEntry = decodeMemoryEntry(lookup.items[0], { draft, source })
+        }
+      } catch {
+        // Non-fatal on success; handled below if createErr is set.
       }
-    } catch {
-      // Non-fatal: fall back to deterministic document ID below.
+    }
+
+    if (createErr) {
+      if (resolvedEntry) {
+        return { ok: true, entry: resolvedEntry }
+      }
+      throw createErr
     }
 
     const now = Date.now()
