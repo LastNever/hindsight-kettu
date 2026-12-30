@@ -2,7 +2,7 @@
   "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
   "name": "hindsight-kettu",
   "displayName": "hindsight-kettu",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "description": "Hindsight memory backend, reflect tool, and nebula studio.",
   "homepage": "https://github.com/LastNever/hindsight-kettu",
   "repository": "https://github.com/LastNever/hindsight-kettu",
@@ -137,8 +137,8 @@
             "zh-CN": "分 Bank 命名模板"
           },
           "description": {
-            "en": "Supports {layer}, {scope}, {projectKey}, and {botId} placeholders for project and bot layers.",
-            "zh-CN": "用于项目与 Bot 层的 Bank 命名模板，支持 {layer}、{scope}、{projectKey}、{botId} 占位符。"
+            "en": "Supports {layer}, {scope}, {projectKey}, {projectName}, {botId}, and {botName} placeholders for project and bot layers. Literal characters such as '::' (e.g. coding-agent::{projectName}) are preserved.",
+            "zh-CN": "用于项目与 Bot 层的 Bank 命名模板，支持 {layer}、{scope}、{projectKey}、{projectName}、{botId}、{botName} 占位符，并保留模板字面量中的冒号等合法字符（如 coding-agent::{projectName}）。"
           },
           "showWhen": {
             "key": "bankStrategy",
@@ -291,6 +291,19 @@
           "description": {
             "en": "Filter out low-relevance semantic recall hits below this score when scores are returned. Set to 0 to disable filtering.",
             "zh-CN": "当服务端返回相关度分数时过滤低于该阈值的噪音结果；设为 0 则不过滤。"
+          }
+        },
+        {
+          "key": "reflectTimeoutSeconds",
+          "type": "string",
+          "default": "60",
+          "title": {
+            "en": "Reflect timeout (seconds)",
+            "zh-CN": "反思超时时间（秒）"
+          },
+          "description": {
+            "en": "Timeout in seconds for /reflect calls from hindsight_kettu__reflect (10–300, default 60; Atlas Reflect uses at least 90s).",
+            "zh-CN": "hindsight_kettu__reflect 工具调用 /reflect 的超时时间（10–300 秒，默认 60；星云反思台至少 90 秒）。"
           }
         }
       ],

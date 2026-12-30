@@ -217,6 +217,7 @@ const state = {
   selectedModelId: null,
   modelFilter: '',
   editingModelId: null,
+  editingModelOriginalRefresh: false,
   confirmAction: null,
   reflectRunning: false,
 }
@@ -1620,13 +1621,15 @@ function renderSelectedModel() {
 
 function openModelDialog(model) {
   state.editingModelId = model ? model.id : null
+  const autoRefresh = Boolean(
+    model && model.trigger && model.trigger.refresh_after_consolidation,
+  )
+  state.editingModelOriginalRefresh = autoRefresh
   el('model-dialog-title').textContent = model ? t().editModelTitle : t().newModelTitle
   el('dlg-model-name').value = model ? model.name || '' : ''
   el('dlg-model-query').value = model ? model.source_query || '' : ''
   el('dlg-model-tags').value = model && Array.isArray(model.tags) ? model.tags.join(', ') : ''
-  el('dlg-model-auto').checked = Boolean(
-    model && model.trigger && model.trigger.refresh_after_consolidation,
-  )
+  el('dlg-model-auto').checked = autoRefresh
   el('model-dialog').showModal()
 }
 
@@ -2066,15 +2069,18 @@ el('model-form').addEventListener('submit', (e) => {
   if (!name || !sourceQuery) return
 
   if (state.editingModelId) {
-    kettu.postMessage({
+    const payload = {
       type: 'update_mental_model',
       bankId: state.activeBankId,
       modelId: state.editingModelId,
       name,
       sourceQuery,
       tags,
-      refreshAfterConsolidation,
-    })
+    }
+    if (refreshAfterConsolidation !== state.editingModelOriginalRefresh) {
+      payload.refreshAfterConsolidation = refreshAfterConsolidation
+    }
+    kettu.postMessage(payload)
   } else {
     kettu.postMessage({
       type: 'create_mental_model',

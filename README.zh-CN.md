@@ -82,12 +82,13 @@ flowchart LR
 | `apiKey` | *（自建无鉴权可留空）* | Bearer Token，通过 Kettu `secret` 机制加密存于系统钥匙串；Cloud 模式必填。 |
 | `bankStrategy` | `single_bank_tagged` | `single_bank_tagged`（单 Bank + 标签）或 `per_scope_bank`（按作用域分 Bank）。 |
 | `bankId` | `default` | 单 Bank 模式与全局层使用的主 `bank_id`。 |
-| `bankIdTemplate` | `kettu-{layer}-{scope}` | 分 Bank 模式下的 Bank ID 派生模板。 |
+| `bankIdTemplate` | `kettu-{layer}-{scope}` | 分 Bank 模式下的 Bank ID 派生模板，支持 `{layer}`、`{scope}`、`{projectKey}`、`{projectName}`、`{botId}`、`{botName}`，并保留 `::` 等字面量字符（如 `coding-agent::{projectName}`）。 |
 | `botTagMap` | `""` | 可选，逗号/换行分隔的 Bot 跨客户端标签映射，如 `小助理=hermes\|grok:ops`。 |
 | `recallBudget` | `mid` | 多路检索深度：`low` / `mid` / `high`。 |
 | `recallTypes` | `all` | 召回类型：`all`、`observation`（仅洞察）或 `world,experience`（仅原始事实）。 |
 | `contextLimit` | `20` | 新会话开场注入的最近记忆条数上限（`10` / `20` / `30` / `50`）。 |
 | `recallMinScore` | `0.2` | 语义召回最低相关度阈值（`0`–`1`，设为 `0` 关闭过滤）。 |
+| `reflectTimeoutSeconds` | `60` | `hindsight_kettu__reflect` 工具调用 `/reflect` 的超时时间（`10`–`300` 秒，默认 `60`；星云反思台至少 `90` 秒）。 |
 
 ---
 

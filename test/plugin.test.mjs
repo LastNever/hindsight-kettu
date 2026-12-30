@@ -751,6 +751,251 @@ test('localized Chinese timeout errors map to timeout code and do not retry', as
   assert.match(status.summary, /^timeout:/)
 })
 
+test('per_scope_bank preserves :: in bankIdTemplate and supports {projectName} and {botName} with fallbacks', async () => {
+  const seenUrls = []
+  const projectPlugin = createHarness(
+    (req) => {
+      seenUrls.push(req.url)
+      return { status: 200, body: { items: [], total: 0 } }
+    },
+    {
+      settings: {
+        bankStrategy: 'per_scope_bank',
+        bankIdTemplate: 'coding-agent::{projectName}',
+      },
+    },
+  )
+
+  await projectPlugin.hook('memory.list', {
+    scope: { layer: 'project', projectKey: 'proj-hash-1', projectName: 'my-repo' },
+    offset: 0,
+    limit: 10,
+  })
+  assert.equal(
+    seenUrls.at(-1),
+    'https://hs.example.test/server/v1/default/banks/coding-agent%3A%3Amy-repo/memories/list?limit=10&offset=0',
+  )
+
+  await projectPlugin.hook('memory.list', {
+    scope: { layer: 'project', projectKey: 'proj-hash-2', projectName: 'My / Repo' },
+    offset: 0,
+    limit: 10,
+  })
+  assert.equal(
+    seenUrls.at(-1),
+    'https://hs.example.test/server/v1/default/banks/coding-agent%3A%3AMy-Repo/memories/list?limit=10&offset=0',
+  )
+
+  // Empty or non-ASCII projectName falls back to sanitized projectKey instead of 'default'.
+  await projectPlugin.hook('memory.list', {
+    scope: { layer: 'project', projectKey: 'my/key-1', projectName: '' },
+    offset: 0,
+    limit: 10,
+  })
+  assert.equal(
+    seenUrls.at(-1),
+    'https://hs.example.test/server/v1/default/banks/coding-agent%3A%3Amy-key-1/memories/list?limit=10&offset=0',
+  )
+
+  await projectPlugin.hook('memory.list', {
+    scope: { layer: 'project', projectKey: 'my/key-2', projectName: '我的项目' },
+    offset: 0,
+    limit: 10,
+  })
+  assert.equal(
+    seenUrls.at(-1),
+    'https://hs.example.test/server/v1/default/banks/coding-agent%3A%3Amy-key-2/memories/list?limit=10&offset=0',
+  )
+
+  const botUrls = []
+  const botPlugin = createHarness(
+    (req) => {
+      botUrls.push(req.url)
+      return { status: 200, body: { items: [], total: 0 } }
+    },
+    {
+      settings: {
+        bankStrategy: 'per_scope_bank',
+        bankIdTemplate: 'agent::{botName}',
+      },
+    },
+  )
+
+  await botPlugin.hook('memory.list', {
+    scope: { layer: 'bot', botId: 'bot-42', botName: 'Ops Bot' },
+    offset: 0,
+    limit: 10,
+  })
+  assert.equal(
+    botUrls.at(-1),
+    'https://hs.example.test/server/v1/default/banks/agent%3A%3AOps-Bot/memories/list?limit=10&offset=0',
+  )
+
+  await botPlugin.hook('memory.list', {
+    scope: { layer: 'bot', botId: 'bot-42', botName: '小助理' },
+    offset: 0,
+    limit: 10,
+  })
+  assert.equal(
+    botUrls.at(-1),
+    'https://hs.example.test/server/v1/default/banks/agent%3A%3Abot-42/memories/list?limit=10&offset=0',
+  )
+
+  // Invalid literal path separators in template are rejected by validateBankId.
+  const badTemplatePlugin = createHarness(
+    () => ({ status: 200, body: { items: [], total: 0 } }),
+    {
+      settings: {
+        bankStrategy: 'per_scope_bank',
+        bankIdTemplate: 'bad/slash::{projectName}',
+      },
+    },
+  )
+  await assert.rejects(
+    () =>
+      badTemplatePlugin.hook('memory.list', {
+        scope: { layer: 'project', projectKey: 'proj-1', projectName: 'repo' },
+        offset: 0,
+        limit: 10,
+      }),
+    /invalid_params/,
+  )
+})
+
+test('update_mental_model preserves existing trigger fields and omits trigger when unchanged', async () => {
+  const existingTrigger = {
+    refresh_after_consolidation: true,
+    mode: 'delta',
+    fact_types: ['world', 'experience'],
+    tags_match: 'any_strict',
+    exclude_mental_models: true,
+    recall_max_tokens: 8192,
+    budget: 'high',
+  }
+  const patchBodies = []
+  let detailGets = 0
+
+  const plugin = createHarness((req) => {
+    if (req.method === 'GET' && req.url.includes('/mental-models/mm-rich?detail=content')) {
+      detailGets++
+      return {
+        status: 200,
+        body: {
+          id: 'mm-rich',
+          name: 'Managed Knowledge Page',
+          source_query: 'Original query',
+          tags: ['project:app'],
+          trigger: existingTrigger,
+        },
+      }
+    }
+    if (req.method === 'PATCH' && req.url.endsWith('/mental-models/mm-rich')) {
+      patchBodies.push(req.body)
+      return { status: 200, body: { id: 'mm-rich' } }
+    }
+    if (req.method === 'GET' && req.url.includes('/mental-models?')) {
+      return { status: 200, body: { items: [{ id: 'mm-rich', name: 'Updated', trigger: existingTrigger }], total: 1 } }
+    }
+    return { status: 404, body: {} }
+  })
+
+  // 1. Omitting refreshAfterConsolidation does not fetch detail and omits trigger from PATCH.
+  await plugin.emit('ui.message', {
+    view: 'nebula',
+    frame: 'f-mm',
+    params: {},
+    locale: 'en',
+    message: {
+      type: 'update_mental_model',
+      bankId: 'default',
+      modelId: 'mm-rich',
+      name: 'Renamed Only',
+      sourceQuery: 'Original query',
+      tags: ['project:app'],
+    },
+  })
+  assert.equal(detailGets, 0)
+  assert.equal('trigger' in patchBodies[0], false)
+
+  // 2. Passing the same refreshAfterConsolidation value omits trigger from PATCH.
+  await plugin.emit('ui.message', {
+    view: 'nebula',
+    frame: 'f-mm',
+    params: {},
+    locale: 'en',
+    message: {
+      type: 'update_mental_model',
+      bankId: 'default',
+      modelId: 'mm-rich',
+      name: 'Same Trigger Flag',
+      sourceQuery: 'Original query',
+      tags: ['project:app'],
+      refreshAfterConsolidation: true,
+    },
+  })
+  assert.equal(detailGets, 1)
+  assert.equal('trigger' in patchBodies[1], false)
+
+  // 3. Toggling refreshAfterConsolidation merges into existing trigger without dropping fields.
+  await plugin.emit('ui.message', {
+    view: 'nebula',
+    frame: 'f-mm',
+    params: {},
+    locale: 'en',
+    message: {
+      type: 'update_mental_model',
+      bankId: 'default',
+      modelId: 'mm-rich',
+      name: 'Toggled Trigger Flag',
+      sourceQuery: 'Original query',
+      tags: ['project:app'],
+      refreshAfterConsolidation: false,
+    },
+  })
+  assert.equal(detailGets, 2)
+  assert.deepEqual(patchBodies[2].trigger, {
+    ...existingTrigger,
+    refresh_after_consolidation: false,
+  })
+})
+
+test('reflect tool defaults timeout to 60s and honors configurable reflectTimeoutSeconds', async () => {
+  const seenTimeouts = []
+  const makePlugin = (reflectTimeoutSeconds) =>
+    createHarness(
+      (req) => {
+        seenTimeouts.push(req.timeoutMs)
+        return { status: 200, body: { text: 'ok', abstained: false } }
+      },
+      reflectTimeoutSeconds === undefined ? {} : { settings: { reflectTimeoutSeconds } },
+    )
+
+  await makePlugin(undefined).tool('reflect', { query: 'default timeout' })
+  assert.equal(seenTimeouts.at(-1), 60000)
+
+  const customPlugin = makePlugin('120')
+  await customPlugin.tool('reflect', { query: 'custom timeout' })
+  assert.equal(seenTimeouts.at(-1), 120000)
+
+  await customPlugin.emit('ui.message', {
+    view: 'nebula',
+    frame: 'f-ref',
+    params: {},
+    locale: 'en',
+    message: { type: 'reflect', bankId: 'default', query: 'ui custom timeout', budget: 'mid' },
+  })
+  assert.equal(seenTimeouts.at(-1), 120000)
+
+  await makePlugin('5').tool('reflect', { query: 'clamped low' })
+  assert.equal(seenTimeouts.at(-1), 10000)
+
+  await makePlugin('999').tool('reflect', { query: 'clamped high' })
+  assert.equal(seenTimeouts.at(-1), 300000)
+
+  await makePlugin('not-a-number').tool('reflect', { query: 'invalid fallback' })
+  assert.equal(seenTimeouts.at(-1), 60000)
+})
+
 
 
 

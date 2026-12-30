@@ -67,7 +67,10 @@ const STATUS_FETCH_TIMEOUT_MS = 4500
 const CONTEXT_FETCH_TIMEOUT_MS = 1400
 const MIN_RETRY_TIMEOUT_MS = 1000
 const GRAPH_FETCH_TIMEOUT_MS = 25000
-const TOOL_REFLECT_TIMEOUT_MS = 28000
+const DEFAULT_REFLECT_TIMEOUT_SECONDS = 60
+const MIN_REFLECT_TIMEOUT_SECONDS = 10
+const MAX_REFLECT_TIMEOUT_SECONDS = 300
+const DEFAULT_TOOL_REFLECT_TIMEOUT_MS = DEFAULT_REFLECT_TIMEOUT_SECONDS * 1000
 const UI_REFLECT_TIMEOUT_MS = 90000
 
 /** @type {{ ok: boolean; at: number; summary: string; elapsedMs?: number; stats?: Record<string, unknown> | null } | null} */
@@ -403,6 +406,7 @@ function buildQueryString(params) {
  *   recallTypesRaw: string
  *   contextLimit: number
  *   recallMinScore: number
+ *   reflectTimeoutMs: number
  * }} HindsightConfig
  */
 
@@ -430,15 +434,16 @@ function validateBankId(raw, fieldLabel) {
 /**
  * Sanitizes an arbitrary scope identifier into a safe Hindsight bank ID segment.
  * @param {string} raw
+ * @param {string} [fallback]
  * @returns {string}
  */
-function sanitizeBankSegment(raw) {
+function sanitizeBankSegment(raw, fallback) {
   const cleaned = String(raw || '')
     .trim()
     .replace(/[^A-Za-z0-9._-]+/g, '-')
     .replace(/-+/g, '-')
     .replace(/^-+|-+$/g, '')
-  return safeSlice(cleaned || 'default', 64)
+  return safeSlice(cleaned || fallback || 'default', 64)
 }
 
 /**
@@ -562,6 +567,7 @@ async function readConfig() {
   const recallTypesRaw = String((await kettu.call('settings.get', 'recallTypes')) || DEFAULT_RECALL_TYPES).trim()
   const contextLimitRaw = String((await kettu.call('settings.get', 'contextLimit')) || String(DEFAULT_CONTEXT_LIMIT)).trim()
   const recallMinScoreRaw = String((await kettu.call('settings.get', 'recallMinScore')) || '').trim()
+  const reflectTimeoutRaw = String((await kettu.call('settings.get', 'reflectTimeoutSeconds')) || '').trim()
   const apiKeySecret = await kettu.call('settings.secret', 'apiKey')
   const apiKey = apiKeySecret && String(apiKeySecret).trim() ? String(apiKeySecret).trim() : null
 
@@ -602,6 +608,17 @@ async function readConfig() {
     }
   }
 
+  let reflectTimeoutSeconds = DEFAULT_REFLECT_TIMEOUT_SECONDS
+  if (reflectTimeoutRaw !== '') {
+    const parsedTimeout = Number(reflectTimeoutRaw)
+    if (Number.isFinite(parsedTimeout) && parsedTimeout > 0) {
+      reflectTimeoutSeconds = Math.min(
+        MAX_REFLECT_TIMEOUT_SECONDS,
+        Math.max(MIN_REFLECT_TIMEOUT_SECONDS, Math.round(parsedTimeout)),
+      )
+    }
+  }
+
   return {
     endpoint,
     apiKey,
@@ -616,6 +633,7 @@ async function readConfig() {
     recallTypesRaw: recallTypesRaw || DEFAULT_RECALL_TYPES,
     contextLimit,
     recallMinScore,
+    reflectTimeoutMs: reflectTimeoutSeconds * 1000,
   }
 }
 
@@ -794,16 +812,21 @@ function resolveScopeTarget(cfg, scope) {
         queryTagsMatch: 'any',
       }
     }
-    const scopeToken =
-      scope.layer === 'project'
-        ? sanitizeBankSegment(scope.projectKey)
-        : sanitizeBankSegment(scope.botId)
+    const projectKeyToken = scope.layer === 'project' ? sanitizeBankSegment(scope.projectKey) : ''
+    const projectNameToken =
+      scope.layer === 'project' ? sanitizeBankSegment(scope.projectName, projectKeyToken) : ''
+    const botIdToken = scope.layer === 'bot' ? sanitizeBankSegment(scope.botId) : ''
+    const botNameToken =
+      scope.layer === 'bot' ? sanitizeBankSegment(scope.botName, botIdToken) : ''
+    const scopeToken = scope.layer === 'project' ? projectKeyToken : botIdToken
     const rendered = cfg.bankIdTemplate
       .replace(/\{layer\}/g, scope.layer)
       .replace(/\{scope\}/g, scopeToken)
-      .replace(/\{projectKey\}/g, scope.layer === 'project' ? scopeToken : '')
-      .replace(/\{botId\}/g, scope.layer === 'bot' ? scopeToken : '')
-    const bankId = validateBankId(sanitizeBankSegment(rendered), 'Derived Bank ID')
+      .replace(/\{projectKey\}/g, projectKeyToken)
+      .replace(/\{projectName\}/g, projectNameToken)
+      .replace(/\{botId\}/g, botIdToken)
+      .replace(/\{botName\}/g, botNameToken)
+    const bankId = validateBankId(rendered, 'Derived Bank ID')
     return {
       bankId,
       writeTags: scopeTags,
@@ -1513,7 +1536,7 @@ async function reflectBank(cfg, bankId, opts) {
   }
   const res = await hindsightFetch(cfg, 'POST', bankPath(bankId, '/reflect'), {
     body: payload,
-    timeoutMs: opts.timeoutMs || TOOL_REFLECT_TIMEOUT_MS,
+    timeoutMs: opts.timeoutMs || cfg.reflectTimeoutMs || DEFAULT_TOOL_REFLECT_TIMEOUT_MS,
     stream: true,
   })
   if (res.status < 200 || res.status >= 300) {
@@ -2349,7 +2372,7 @@ exports.reflect = async (args) => {
     tags,
     tagsMatch: 'any',
     includeFacts: args.include_facts === true,
-    timeoutMs: TOOL_REFLECT_TIMEOUT_MS,
+    timeoutMs: cfg.reflectTimeoutMs,
   })
 
   return {
@@ -2932,7 +2955,18 @@ async function handleCustomViewMessage(evt) {
         body.tags = msg.tags.filter((t) => typeof t === 'string' && t.trim()).map((t) => t.trim())
       }
       if (typeof msg.refreshAfterConsolidation === 'boolean') {
-        body.trigger = { refresh_after_consolidation: msg.refreshAfterConsolidation }
+        const existing = await fetchMentalModelDetail(cfg, activeBankId, modelId)
+        if (existing) {
+          const existingTrigger = isObject(existing.trigger) ? existing.trigger : null
+          const prevRefresh = Boolean(existingTrigger && existingTrigger.refresh_after_consolidation)
+          if (prevRefresh !== msg.refreshAfterConsolidation) {
+            body.trigger = existingTrigger
+              ? { ...existingTrigger, refresh_after_consolidation: msg.refreshAfterConsolidation }
+              : { refresh_after_consolidation: msg.refreshAfterConsolidation }
+          }
+        } else {
+          body.trigger = { refresh_after_consolidation: msg.refreshAfterConsolidation }
+        }
       }
       const res = await hindsightFetch(
         cfg,
@@ -3018,7 +3052,7 @@ async function handleCustomViewMessage(evt) {
         tags,
         tagsMatch: 'any',
         includeFacts: true,
-        timeoutMs: UI_REFLECT_TIMEOUT_MS,
+        timeoutMs: Math.max(cfg.reflectTimeoutMs, UI_REFLECT_TIMEOUT_MS),
       })
       await replyFrame(evt.frame, {
         type: 'reflect_result',

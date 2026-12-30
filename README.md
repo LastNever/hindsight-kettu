@@ -83,12 +83,13 @@ Install directly in Kettu from this repository URL (`https://github.com/LastNeve
 | `apiKey` | *(optional for self-hosted)* | Bearer token stored encrypted in your OS keychain via Kettu `secret` storage. Required for Hindsight Cloud. |
 | `bankStrategy` | `single_bank_tagged` | `single_bank_tagged` (shared bank + scope tags) or `per_scope_bank` (isolated bank per project/bot). |
 | `bankId` | `default` | Primary Hindsight `bank_id` used in single-bank mode and for the global layer. |
-| `bankIdTemplate` | `kettu-{layer}-{scope}` | Derived bank naming template when `bankStrategy = per_scope_bank`. |
+| `bankIdTemplate` | `kettu-{layer}-{scope}` | Derived bank naming template when `bankStrategy = per_scope_bank`. Supports `{layer}`, `{scope}`, `{projectKey}`, `{projectName}`, `{botId}`, `{botName}`, and preserves literal characters like `::` (e.g. `coding-agent::{projectName}`). |
 | `botTagMap` | `""` | Optional comma/newline rules mapping Kettu bot name or ID to external tags (e.g. `Assistant=hermes\|grok:ops`). |
 | `recallBudget` | `mid` | Multi-path retrieval depth: `low`, `mid`, or `high`. |
 | `recallTypes` | `all` | `all`, `observation` (consolidated insights only), or `world,experience` (raw facts only). |
 | `contextLimit` | `20` | Maximum recent memories injected into new session starting context (`10` / `20` / `30` / `50`). |
 | `recallMinScore` | `0.2` | Minimum semantic recall score threshold (`0`–`1`; set `0` to disable). |
+| `reflectTimeoutSeconds` | `60` | Timeout in seconds for `/reflect` calls from `hindsight_kettu__reflect` (`10`–`300`, default `60`; Atlas Reflect uses at least `90s`). |
 
 ---
 
